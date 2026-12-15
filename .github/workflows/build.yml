@@ -1,0 +1,1455 @@
+name: Build Blaze UI (Fabric 1.21.11)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tulis build.gradle
+        run: |
+          mkdir -p "$(dirname "mod/build.gradle")"
+          cat > "mod/build.gradle" <<'BLAZE_EOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+          }
+          version = '1.0.0'
+          group = 'com.blaze'
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+              options.encoding = 'UTF-8'
+          }
+          BLAZE_EOF
+
+      - name: Tulis gradle.properties
+        run: |
+          mkdir -p "$(dirname "mod/gradle.properties")"
+          cat > "mod/gradle.properties" <<'BLAZE_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.configuration-cache=false
+          minecraft_version=1.21.11
+          loader_version=0.20.1
+          loom_version=1.19-SNAPSHOT
+          fabric_api_version=0.141.7+1.21.11
+          BLAZE_EOF
+
+      - name: Tulis settings.gradle
+        run: |
+          mkdir -p "$(dirname "mod/settings.gradle")"
+          cat > "mod/settings.gradle" <<'BLAZE_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'blazeui'
+          BLAZE_EOF
+
+      - name: Tulis BlazeClient.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/BlazeClient.java")"
+          cat > "mod/src/main/java/com/blaze/ui/BlazeClient.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.blaze3d.vertex.VertexConsumer;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.Screens;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+          import net.minecraft.client.gui.screens.inventory.MerchantScreen;
+          import net.minecraft.client.renderer.rendertype.RenderTypes;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.phys.Vec3;
+          import org.lwjgl.glfw.GLFW;
+
+          public class BlazeClient implements ClientModInitializer {
+              private static KeyMapping menuKey, capeKey, itemKey, lookKey;
+
+              @Override
+              public void onInitializeClient() {
+                  Config.load();
+                  Capes.reload();
+
+                  KeyMapping.Category cat = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("blazeui", "main"));
+                  menuKey = key("menu", GLFW.GLFW_KEY_RIGHT_SHIFT, cat);
+                  capeKey = key("cape", GLFW.GLFW_KEY_C, cat);
+                  itemKey = key("items", GLFW.GLFW_KEY_O, cat);
+                  lookKey = key("freelook", GLFW.GLFW_KEY_LEFT_ALT, cat);
+
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (menuKey.consumeClick()) if (mc.screen == null) mc.setScreen(new SettingsScreen());
+                      while (capeKey.consumeClick()) if (mc.screen == null) mc.setScreen(new CapeScreen());
+                      while (itemKey.consumeClick()) if (mc.screen == null) mc.setScreen(new ItemScreen(null));
+                      FreeLook.tick(mc, lookKey.isDown());
+                      FastTrade.tick(mc);
+                  });
+
+                  ScreenEvents.AFTER_INIT.register((mc, screen, w, h) -> {
+                      if (screen instanceof MerchantScreen ms && Config.I.fastTrade) {
+                          Screens.getButtons(screen).add(Button.builder(Component.literal("Fast Trade"), b -> FastTrade.toggle(ms))
+                                  .bounds((w - 276) / 2 + 196, (h - 166) / 2 - 22, 80, 20).build());
+                      }
+                      if (screen instanceof InventoryScreen) {
+                          Screens.getButtons(screen).add(Button.builder(Component.literal("Items"),
+                                  b -> mc.setScreen(new ItemScreen(screen))).bounds(4, h - 24, 50, 20).build());
+                          Screens.getButtons(screen).add(Button.builder(Component.literal("Blaze"),
+                                  b -> mc.setScreen(new SettingsScreen())).bounds(58, h - 24, 50, 20).build());
+                      }
+                  });
+
+                  HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("blazeui", "jade"), (g, delta) -> Jade.render(g));
+
+                  HudElementRegistry.replaceElement(VanillaHudElements.CROSSHAIR, original -> (g, delta) -> {
+                      Minecraft mc = Minecraft.getInstance();
+                      if (Config.I.crosshair && mc.player != null && !mc.player.isSpectator()
+                              && mc.options.getCameraType().isFirstPerson()) {
+                          if (!mc.options.hideGui) Crosshair.hud(g);
+                      } else {
+                          original.render(g, delta);
+                      }
+                  });
+
+                  WorldRenderEvents.BEFORE_BLOCK_OUTLINE.register((context, outline) -> {
+                      if (!Config.I.rainbowOutline || outline == null) return true;
+                      Vec3 cam = context.worldState().cameraRenderState.pos;
+                      BlockPos pos = outline.pos();
+                      PoseStack.Pose pose = context.matrices().last();
+                      VertexConsumer buf = context.consumers().getBuffer(RenderTypes.lines());
+                      double ox = pos.getX() - cam.x, oy = pos.getY() - cam.y, oz = pos.getZ() - cam.z;
+                      outline.shape().forAllEdges((x1, y1, z1, x2, y2, z2) -> {
+                          float nx = (float) (x2 - x1), ny = (float) (y2 - y1), nz = (float) (z2 - z1);
+                          float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+                          if (len == 0) return;
+                          nx /= len; ny /= len; nz /= len;
+                          buf.addVertex(pose, (float) (x1 + ox), (float) (y1 + oy), (float) (z1 + oz))
+                                  .setColor(Config.rainbow((float) (x1 + y1 + z1) / 3f)).setNormal(pose, nx, ny, nz).setLineWidth(3f);
+                          buf.addVertex(pose, (float) (x2 + ox), (float) (y2 + oy), (float) (z2 + oz))
+                                  .setColor(Config.rainbow((float) (x2 + y2 + z2) / 3f)).setNormal(pose, nx, ny, nz).setLineWidth(3f);
+                      });
+                      return false;
+                  });
+              }
+
+              private static KeyMapping key(String name, int code, KeyMapping.Category cat) {
+                  return KeyBindingHelper.registerKeyBinding(
+                          new KeyMapping("key.blazeui." + name, InputConstants.Type.KEYSYM, code, cat));
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis CapeScreen.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/CapeScreen.java")"
+          cat > "mod/src/main/java/com/blaze/ui/CapeScreen.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.client.renderer.entity.state.EntityRenderState;
+          import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.util.Util;
+          import org.joml.Quaternionf;
+          import org.joml.Vector3f;
+
+          public class CapeScreen extends Screen {
+              private float angle = 20;
+              private int scroll;
+
+              public CapeScreen() {
+                  super(Component.literal("Cape"));
+              }
+
+              private int left() { return Math.max(4, width / 2 - 190); }
+              private int panelWidth() { return Math.min(380, width - 8); }
+              private int half() { return panelWidth() / 2; }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float partial) {
+                  int x = left(), y = 8, w = panelWidth(), h = height - 16, half = half();
+                  Glass.panel(g, x, y, half - 3, h);
+                  Glass.panel(g, x + half + 3, y, w - half - 3, h);
+                  g.drawString(font, "Preview (geser untuk putar)", x + 8, y + 7, 0xFFFFFFFF, false);
+                  drawPlayer(g, x + 4, y + 20, x + half - 7, y + h - 4);
+
+                  int lx = x + half + 9, lw = w - half - 15;
+                  g.drawString(font, "Daftar Cape", lx, y + 7, 0xFFFFFFFF, false);
+                  g.enableScissor(lx, y + 20, lx + lw, y + h - 46);
+                  for (int i = 0; i <= Capes.NAMES.size(); i++) {
+                      int ry = y + 20 + i * 20 - scroll;
+                      String file = i == 0 ? "" : Capes.NAMES.get(i - 1);
+                      Glass.button(g, lx, ry, lw, 18, file.equals(Config.I.capeName), inside(mx, my, lx, ry, lw, 18));
+                      g.drawString(font, i == 0 ? "Tanpa cape" : font.plainSubstrByWidth(file, lw - 10), lx + 5, ry + 5, 0xFFFFFFFF, false);
+                  }
+                  g.disableScissor();
+
+                  int by = y + h - 42, bw = (lw - 4) / 2;
+                  Glass.button(g, lx, by, bw, 18, false, inside(mx, my, lx, by, bw, 18));
+                  g.drawCenteredString(font, "Buka folder", lx + bw / 2, by + 5, 0xFFFFFFFF);
+                  Glass.button(g, lx + bw + 4, by, bw, 18, false, inside(mx, my, lx + bw + 4, by, bw, 18));
+                  g.drawCenteredString(font, "Refresh", lx + bw + 4 + bw / 2, by + 5, 0xFFFFFFFF);
+                  g.drawString(font, "Taruh .png di folder 'cape'", lx, by + 24, 0xFF9FB0C8, false);
+              }
+
+              private void drawPlayer(GuiGraphics g, int x0, int y0, int x1, int y1) {
+                  var player = minecraft.player;
+                  if (player == null) return;
+                  EntityRenderState state = minecraft.getEntityRenderDispatcher().getRenderer(player).createRenderState(player, 1.0F);
+                  state.lightCoords = 0xF000F0;
+                  state.shadowPieces.clear();
+                  state.outlineColor = 0;
+                  if (state instanceof LivingEntityRenderState living) {
+                      living.bodyRot = angle;
+                      living.yRot = 0;
+                      living.xRot = 0;
+                  }
+                  float scale = (y1 - y0) / 2.4F;
+                  g.submitEntityRenderState(state, scale, new Vector3f(0, state.boundingBoxHeight / 2F, 0),
+                          new Quaternionf().rotateZ((float) Math.PI), new Quaternionf(), x0, y0, x1, y1);
+              }
+
+              private static boolean inside(double mx, double my, int x, int y, int w, int h) {
+                  return mx >= x && mx < x + w && my >= y && my < y + h;
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent e, boolean doubleClick) {
+                  int y = 8, h = height - 16, lx = left() + half() + 9, lw = panelWidth() - half() - 15;
+                  int by = y + h - 42, bw = (lw - 4) / 2;
+                  if (inside(e.x(), e.y(), lx, by, bw, 18)) {
+                      Util.getPlatform().openPath(Capes.folder());
+                      return true;
+                  }
+                  if (inside(e.x(), e.y(), lx + bw + 4, by, bw, 18)) {
+                      Capes.reload();
+                      return true;
+                  }
+                  if (inside(e.x(), e.y(), lx, y + 20, lw, h - 66)) {
+                      int i = ((int) e.y() - (y + 20) + scroll) / 20;
+                      if (i <= Capes.NAMES.size()) {
+                          Config.I.capeName = i == 0 ? "" : Capes.NAMES.get(i - 1);
+                          Config.save();
+                      }
+                      return true;
+                  }
+                  return super.mouseClicked(e, doubleClick);
+              }
+
+              @Override
+              public boolean mouseDragged(MouseButtonEvent e, double dx, double dy) {
+                  if (e.x() < left() + half()) angle += (float) dx * 2;
+                  else scroll = (int) Math.clamp(scroll - dy, 0, Math.max(0, Capes.NAMES.size() * 20 - 40));
+                  return true;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+                  scroll = (int) Math.clamp(scroll - sy * 16, 0, Math.max(0, Capes.NAMES.size() * 20 - 40));
+                  return true;
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis Capes.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/Capes.java")"
+          cat > "mod/src/main/java/com/blaze/ui/Capes.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import com.mojang.blaze3d.platform.NativeImage;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.texture.DynamicTexture;
+          import net.minecraft.resources.Identifier;
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.stream.Stream;
+
+          public class Capes {
+              public static final List<String> NAMES = new ArrayList<>();
+              private static String loadedName = "";
+              private static Identifier loaded;
+              private static int version;
+
+              public static Path folder() {
+                  return FabricLoader.getInstance().getGameDir().resolve("cape");
+              }
+
+              public static void reload() {
+                  NAMES.clear();
+                  loadedName = "";
+                  try {
+                      Files.createDirectories(folder());
+                      try (Stream<Path> files = Files.list(folder())) {
+                          files.map(p -> p.getFileName().toString())
+                                  .filter(n -> n.toLowerCase().endsWith(".png")).sorted().forEach(NAMES::add);
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              /** Texture cape yang dipilih, atau null. */
+              public static Identifier current() {
+                  String name = Config.I.capeName;
+                  if (!Config.I.cape || name.isEmpty()) return null;
+                  if (name.equals(loadedName)) return loaded;
+                  loadedName = name;
+                  var textures = Minecraft.getInstance().getTextureManager();
+                  if (loaded != null) textures.release(loaded);
+                  loaded = null;
+                  try (InputStream in = Files.newInputStream(folder().resolve(name));
+                       NativeImage source = NativeImage.read(in)) {
+                      int w = source.getWidth(), h = source.getHeight();
+                      if (w < 22 || h < 17 || w > 2048 || h > 1024) return null;
+                      // Cape 22x17 ditaruh ke kanvas 64x32, ukuran 2:1 dipakai langsung
+                      boolean full = w == h * 2;
+                      int scale = full ? 1 : Math.max(1, w / 22);
+                      NativeImage sheet = new NativeImage(full ? w : 64 * scale, full ? h : 32 * scale, true);
+                      for (int y = 0; y < Math.min(h, sheet.getHeight()); y++)
+                          for (int x = 0; x < Math.min(w, sheet.getWidth()); x++)
+                              sheet.setPixel(x, y, source.getPixel(x, y));
+                      Identifier id = Identifier.fromNamespaceAndPath("blazeui", "cape/" + (version++));
+                      textures.register(id, new DynamicTexture(() -> "blazeui cape", sheet));
+                      loaded = id;
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+                  return loaded;
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis Config.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/Config.java")"
+          cat > "mod/src/main/java/com/blaze/ui/Config.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public class Config {
+              public static class Hand {
+                  public float x = 0, y = 0, z = 0, scale = 1, pitch = 0, yaw = 0, roll = 0;
+              }
+
+              public boolean fastTrade = true, rainbowOutline = true, rainbowXp = true, freelook = true,
+                      raidGlow = true, jade = true, viewModel = true, cape = true;
+              public String capeName = "";
+              public boolean crosshair = true;
+              public int crossShape = 0, crossColor = 0xFF40FF60;
+              public float crossSize = 1, crossThick = 1, crossGap = 1;
+              public Hand main = new Hand(), off = new Hand();
+
+              public static Config I = new Config();
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("blazeui.json");
+              }
+
+              public static void load() {
+                  try {
+                      if (Files.exists(file())) {
+                          Config c = GSON.fromJson(Files.readString(file()), Config.class);
+                          if (c != null) I = c;
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              public static void save() {
+                  try {
+                      Files.writeString(file(), GSON.toJson(I));
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              public static int rainbow(float offset) {
+                  float h = ((System.currentTimeMillis() % 4000L) / 4000f + offset) % 1f;
+                  return 0xFF000000 | java.awt.Color.HSBtoRGB(h, 0.8f, 1f);
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis Crosshair.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/Crosshair.java")"
+          cat > "mod/src/main/java/com/blaze/ui/Crosshair.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+
+          public class Crosshair {
+              public static final String[] SHAPES = {"Plus", "Titik", "Lingkaran", "Kotak", "X", "T"};
+              /** 0 berarti rainbow. */
+              public static final int[] COLORS = {0xFFFFFFFF, 0xFFFF4040, 0xFF40FF60, 0xFF40A0FF,
+                      0xFFFFE040, 0xFF40FFFF, 0xFFFF50E0, 0xFF000000, 0};
+
+              public static void draw(GuiGraphics g, int cx, int cy) {
+                  Config c = Config.I;
+                  int color = c.crossColor == 0 ? Config.rainbow(0) : c.crossColor;
+                  int len = Math.max(2, Math.round(5 * c.crossSize));
+                  int t = Math.max(1, Math.round(c.crossThick));
+                  int gap = Math.round(c.crossGap);
+                  int o = t / 2;
+                  switch (Math.floorMod(c.crossShape, SHAPES.length)) {
+                      case 0, 5 -> {
+                          g.fill(cx - gap - len, cy - o, cx - gap, cy - o + t, color);
+                          g.fill(cx + gap + 1, cy - o, cx + gap + 1 + len, cy - o + t, color);
+                          g.fill(cx - o, cy + gap + 1, cx - o + t, cy + gap + 1 + len, color);
+                          if (c.crossShape == 0) g.fill(cx - o, cy - gap - len, cx - o + t, cy - gap, color);
+                          if (gap == 0) g.fill(cx - o, cy - o, cx - o + t, cy - o + t, color);
+                      }
+                      case 1 -> {
+                          int r = Math.max(1, Math.round(2 * c.crossSize));
+                          for (int y = -r; y <= r; y++) {
+                              int w = (int) Math.round(Math.sqrt(r * r - y * y));
+                              g.fill(cx - w, cy + y, cx + w + 1, cy + y + 1, color);
+                          }
+                      }
+                      case 2 -> {
+                          int r = len + gap;
+                          for (int i = 0; i < 90; i++) {
+                              double a = i * Math.PI / 45;
+                              int x = cx + (int) Math.round(Math.cos(a) * r) - o;
+                              int y = cy + (int) Math.round(Math.sin(a) * r) - o;
+                              g.fill(x, y, x + t, y + t, color);
+                          }
+                      }
+                      case 3 -> {
+                          int r = len + gap;
+                          g.fill(cx - r, cy - r, cx + r + 1, cy - r + t, color);
+                          g.fill(cx - r, cy + r + 1 - t, cx + r + 1, cy + r + 1, color);
+                          g.fill(cx - r, cy - r + t, cx - r + t, cy + r + 1 - t, color);
+                          g.fill(cx + r + 1 - t, cy - r + t, cx + r + 1, cy + r + 1 - t, color);
+                      }
+                      default -> {
+                          for (int i = gap; i <= gap + len; i++) {
+                              for (int sx = -1; sx <= 1; sx += 2)
+                                  for (int sy = -1; sy <= 1; sy += 2)
+                                      g.fill(cx + i * sx - o, cy + i * sy - o, cx + i * sx - o + t, cy + i * sy - o + t, color);
+                          }
+                      }
+                  }
+              }
+
+              public static void hud(GuiGraphics g) {
+                  Minecraft mc = Minecraft.getInstance();
+                  int cx = g.guiWidth() / 2, cy = g.guiHeight() / 2;
+                  draw(g, cx, cy);
+                  // Indikator cooldown serangan
+                  float charge = mc.player.getAttackStrengthScale(0);
+                  if (charge < 1) {
+                      int y = cy + 16;
+                      g.fill(cx - 8, y, cx + 8, y + 2, 0x80000000);
+                      g.fill(cx - 8, y, cx - 8 + (int) (16 * charge), y + 2, 0xFFFFFFFF);
+                  }
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis FastTrade.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/FastTrade.java")"
+          cat > "mod/src/main/java/com/blaze/ui/FastTrade.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import com.blaze.ui.mixin.MerchantAccessor;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.screens.inventory.MerchantScreen;
+          import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.inventory.MerchantMenu;
+          import net.minecraft.world.item.trading.MerchantOffers;
+
+          public class FastTrade {
+              private static MerchantScreen target;
+              private static int index, wait, count;
+
+              public static void toggle(MerchantScreen screen) {
+                  if (target == screen) {
+                      target = null;
+                      return;
+                  }
+                  target = screen;
+                  index = ((MerchantAccessor) screen).blaze$getShopItem();
+                  wait = 0;
+                  count = 0;
+              }
+
+              public static void tick(Minecraft mc) {
+                  if (target == null) return;
+                  if (mc.screen != target || mc.player == null || mc.gameMode == null || mc.getConnection() == null) {
+                      target = null;
+                      return;
+                  }
+                  if (wait-- > 0) return;
+                  wait = 4;
+
+                  MerchantMenu menu = target.getMenu();
+                  MerchantOffers offers = menu.getOffers();
+                  if (index >= offers.size() || offers.get(index).isOutOfStock() || count++ >= 64) {
+                      target = null;
+                      return;
+                  }
+                  menu.setSelectionHint(index);
+                  menu.tryMoveItems(index);
+                  mc.getConnection().send(new ServerboundSelectTradePacket(index));
+                  // Berhenti kalau bahan habis atau inventory penuh
+                  if (!menu.getSlot(2).hasItem() || mc.player.getInventory().getFreeSlot() == -1) {
+                      target = null;
+                      return;
+                  }
+                  mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis FreeLook.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/FreeLook.java")"
+          cat > "mod/src/main/java/com/blaze/ui/FreeLook.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.minecraft.client.CameraType;
+          import net.minecraft.client.Minecraft;
+
+          public class FreeLook {
+              public static boolean active;
+              public static float yaw, pitch;
+              private static CameraType previous;
+
+              public static void tick(Minecraft mc, boolean down) {
+                  boolean want = down && Config.I.freelook && mc.player != null && mc.screen == null;
+                  if (want == active) return;
+                  if (want) {
+                      yaw = mc.player.getYRot();
+                      pitch = mc.player.getXRot();
+                      previous = mc.options.getCameraType();
+                      mc.options.setCameraType(CameraType.THIRD_PERSON_BACK);
+                  } else if (previous != null) {
+                      mc.options.setCameraType(previous);
+                  }
+                  active = want;
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis Glass.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/Glass.java")"
+          cat > "mod/src/main/java/com/blaze/ui/Glass.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.minecraft.client.gui.GuiGraphics;
+
+          /** Gaya "dark liquid glass": lapisan transparan, sudut bulat, pantulan di tepi atas. */
+          public class Glass {
+              public static void round(GuiGraphics g, int x, int y, int w, int h, int color) {
+                  g.fill(x + 3, y, x + w - 3, y + 1, color);
+                  g.fill(x + 1, y + 1, x + w - 1, y + 3, color);
+                  g.fill(x, y + 3, x + w, y + h - 3, color);
+                  g.fill(x + 1, y + h - 3, x + w - 1, y + h - 1, color);
+                  g.fill(x + 3, y + h - 1, x + w - 3, y + h, color);
+              }
+
+              public static void panel(GuiGraphics g, int x, int y, int w, int h) {
+                  round(g, x, y, w, h, 0x9C0A0F18);
+                  g.fillGradient(x + 2, y + 2, x + w - 2, y + Math.min(h / 2, 30), 0x22CFE4FF, 0x00CFE4FF);
+                  g.fill(x + 3, y, x + w - 3, y + 1, 0x80FFFFFF);
+                  g.fill(x, y + 3, x + 1, y + h - 3, 0x30FFFFFF);
+                  g.fill(x + w - 1, y + 3, x + w, y + h - 3, 0x18FFFFFF);
+                  g.fill(x + 3, y + h - 1, x + w - 3, y + h, 0x286FA8FF);
+              }
+
+              public static void button(GuiGraphics g, int x, int y, int w, int h, boolean selected, boolean hover) {
+                  round(g, x, y, w, h, selected ? 0xA0245A96 : hover ? 0x60506884 : 0x70141C28);
+                  g.fill(x + 3, y, x + w - 3, y + 1, selected ? 0xC0BFE0FF : 0x50FFFFFF);
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis ItemScreen.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/ItemScreen.java")"
+          cat > "mod/src/main/java/com/blaze/ui/ItemScreen.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** JEI versi ringan: cari item, klik untuk lihat resep. */
+          public class ItemScreen extends Screen {
+              private final Screen parent;
+              private final List<ItemStack> items = new ArrayList<>();
+              private final List<Recipes.Recipe> recipes = new ArrayList<>();
+              private ItemStack selected = ItemStack.EMPTY;
+              private String query = "";
+              private int page, recipeIndex;
+
+              public ItemScreen(Screen parent) {
+                  super(Component.literal("Items"));
+                  this.parent = parent;
+              }
+
+              private int cols() { return Math.max(1, (width / 2 - 12) / 18); }
+              private int rows() { return Math.max(1, (height - 60) / 18); }
+              private int gridX() { return width - cols() * 18 - 6; }
+
+              @Override
+              protected void init() {
+                  EditBox box = new EditBox(font, gridX(), 8, cols() * 18, 18, Component.literal("Cari"));
+                  box.setValue(query);
+                  box.setResponder(s -> {
+                      query = s.toLowerCase();
+                      page = 0;
+                      filter();
+                  });
+                  addRenderableWidget(box);
+                  filter();
+              }
+
+              private void filter() {
+                  items.clear();
+                  for (Item item : BuiltInRegistries.ITEM) {
+                      if (item == Items.AIR) continue;
+                      ItemStack stack = new ItemStack(item);
+                      if (stack.getHoverName().getString().toLowerCase().contains(query)
+                              || BuiltInRegistries.ITEM.getKey(item).toString().contains(query)) items.add(stack);
+                  }
+              }
+
+              private void findRecipes() {
+                  recipeIndex = 0;
+                  recipes.clear();
+                  recipes.addAll(Recipes.of(selected));
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float partial) {
+                  Glass.panel(g, gridX() - 4, 4, cols() * 18 + 8, height - 8);
+                  ItemStack hover = ItemStack.EMPTY;
+                  int per = cols() * rows();
+                  for (int i = 0; i < per && page * per + i < items.size(); i++) {
+                      int x = gridX() + i % cols() * 18, y = 30 + i / cols() * 18;
+                      ItemStack stack = items.get(page * per + i);
+                      g.renderItem(stack, x + 1, y + 1);
+                      if (mx >= x && mx < x + 18 && my >= y && my < y + 18) hover = stack;
+                  }
+                  g.drawCenteredString(font, "< " + (page + 1) + "/" + Math.max(1, (items.size() + per - 1) / per) + " >",
+                          gridX() + cols() * 9, height - 20, 0xFFFFFFFF);
+
+                  if (!selected.isEmpty()) {
+                      int w = gridX() - 16;
+                      Glass.panel(g, 4, 4, w, 110);
+                      g.renderItem(selected, 10, 10);
+                      g.drawString(font, selected.getHoverName(), 32, 14, 0xFFFFFFFF, false);
+                      if (recipes.isEmpty()) {
+                          g.drawString(font, "Tidak ada resep", 10, 34, 0xFF9FB0C8, false);
+                      } else {
+                          Recipes.Recipe r = recipes.get(recipeIndex % recipes.size());
+                          g.drawString(font, (recipeIndex % recipes.size() + 1) + "/" + recipes.size() + " " + r.type()
+                                  + " x" + r.output().getCount(), 10, 32, 0xFF6FA8FF, false);
+                          for (int i = 0; i < r.inputs().size(); i++) {
+                              int x = 10 + i % r.width() * 20, y = 46 + i / r.width() * 20;
+                              Glass.round(g, x, y, 18, 18, 0x60FFFFFF);
+                              List<ItemStack> options = r.inputs().get(i);
+                              if (options.isEmpty()) continue;
+                              ItemStack stack = options.get((int) (System.currentTimeMillis() / 1000 % options.size()));
+                              g.renderItem(stack, x + 1, y + 1);
+                              if (mx >= x && mx < x + 18 && my >= y && my < y + 18) hover = stack;
+                          }
+                      }
+                  }
+                  super.render(g, mx, my, partial);
+                  if (!hover.isEmpty()) g.setTooltipForNextFrame(font, hover, mx, my);
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent e, boolean doubleClick) {
+                  int per = cols() * rows();
+                  int col = (int) Math.floor((e.x() - gridX()) / 18), row = (int) Math.floor((e.y() - 30) / 18);
+                  if (col >= 0 && col < cols() && row >= 0 && row < rows() && e.y() >= 30) {
+                      int i = page * per + row * cols() + col;
+                      if (i < items.size()) {
+                          selected = items.get(i);
+                          findRecipes();
+                      }
+                      return true;
+                  }
+                  if (e.y() >= height - 24 && e.x() >= gridX()) {
+                      int pages = Math.max(1, (items.size() + per - 1) / per);
+                      page = Math.floorMod(page + (e.x() < gridX() + cols() * 9 ? -1 : 1), pages);
+                      return true;
+                  }
+                  if (e.x() < gridX() - 12 && e.y() < 114 && !recipes.isEmpty()) {
+                      recipeIndex++;
+                      return true;
+                  }
+                  return super.mouseClicked(e, doubleClick);
+              }
+
+              @Override
+              public void onClose() {
+                  minecraft.setScreen(parent);
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis Jade.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/Jade.java")"
+          cat > "mod/src/main/java/com/blaze/ui/Jade.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.EntityHitResult;
+          import net.minecraft.world.phys.HitResult;
+
+          public class Jade {
+              public static void render(GuiGraphics g) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!Config.I.jade || mc.level == null || mc.screen != null || mc.options.hideGui || mc.hitResult == null) return;
+
+                  String name, info, namespace;
+                  ItemStack icon = ItemStack.EMPTY;
+                  if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
+                      BlockState state = mc.level.getBlockState(hit.getBlockPos());
+                      name = state.getBlock().getName().getString();
+                      namespace = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace();
+                      icon = new ItemStack(state.getBlock().asItem());
+                      info = state.requiresCorrectToolForDrops() ? "Butuh tool yang tepat" : "Bisa diambil";
+                  } else if (mc.hitResult instanceof EntityHitResult hit) {
+                      Entity e = hit.getEntity();
+                      name = e.getName().getString();
+                      namespace = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getNamespace();
+                      info = e instanceof LivingEntity l ? String.format("HP %.1f / %.1f", l.getHealth(), l.getMaxHealth()) : "";
+                  } else {
+                      return;
+                  }
+                  String mod = FabricLoader.getInstance().getModContainer(namespace)
+                          .map(c -> c.getMetadata().getName()).orElse(namespace);
+
+                  int w = Math.max(mc.font.width(name), Math.max(mc.font.width(info), mc.font.width(mod))) + 34;
+                  int x = (mc.getWindow().getGuiScaledWidth() - w) / 2;
+                  Glass.panel(g, x, 4, w, 38);
+                  if (!icon.isEmpty()) g.renderItem(icon, x + 7, 15);
+                  g.drawString(mc.font, name, x + 28, 8, 0xFFFFFFFF, true);
+                  g.drawString(mc.font, info, x + 28, 19, 0xFFB8C4D4, false);
+                  g.drawString(mc.font, mod, x + 28, 30, 0xFF6FA8FF, false);
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis Recipes.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/Recipes.java")"
+          cat > "mod/src/main/java/com/blaze/ui/Recipes.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.server.packs.PackType;
+          import net.minecraft.server.packs.repository.ServerPacksSource;
+          import net.minecraft.world.item.ItemStack;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.*;
+          import java.util.stream.Stream;
+
+          /** Resep dibaca dari data di file game dan mod sendiri, jadi jalan di singleplayer maupun multiplayer. */
+          public class Recipes {
+              public record Recipe(String type, int width, List<List<ItemStack>> inputs, ItemStack output) {}
+
+              private static List<Recipe> all;
+              private static final Map<String, JsonObject> RECIPES = new HashMap<>();
+              private static final Map<String, JsonObject> TAGS = new HashMap<>();
+
+              public static List<Recipe> of(ItemStack wanted) {
+                  if (all == null) load();
+                  return all.stream().filter(r -> r.output().is(wanted.getItem())).toList();
+              }
+
+              private static void load() {
+                  all = new ArrayList<>();
+                  // Data vanilla
+                  try (var pack = ServerPacksSource.createVanillaPackSource()) {
+                      for (String dir : new String[]{"recipe", "tags/item"}) {
+                          pack.listResources(PackType.SERVER_DATA, "minecraft", dir, (id, supplier) -> {
+                              try (InputStream in = supplier.get()) {
+                                  read(id.getNamespace(), id.getPath(), in);
+                              } catch (Exception ignored) {
+                              }
+                          });
+                      }
+                  }
+                  // Data dari mod yang terpasang
+                  for (var mod : FabricLoader.getInstance().getAllMods()) {
+                      if (mod.getMetadata().getId().equals("minecraft")) continue;
+                      mod.findPath("data").ifPresent(Recipes::readFolder);
+                  }
+                  for (JsonObject json : RECIPES.values()) {
+                      try {
+                          parse(json);
+                      } catch (Exception ignored) {
+                          // Resep khusus yang formatnya beda dilewati
+                      }
+                  }
+                  RECIPES.clear();
+                  TAGS.clear();
+              }
+
+              private static void readFolder(Path data) {
+                  try (Stream<Path> files = Files.walk(data)) {
+                      files.filter(p -> p.toString().endsWith(".json")).forEach(p -> {
+                          Path rel = data.relativize(p);
+                          if (rel.getNameCount() < 3) return;
+                          String path = rel.subpath(1, rel.getNameCount()).toString().replace('\\', '/');
+                          try (InputStream in = Files.newInputStream(p)) {
+                              read(rel.getName(0).toString().replace("/", ""), path, in);
+                          } catch (Exception ignored) {
+                          }
+                      });
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private static void read(String namespace, String path, InputStream in) {
+                  boolean recipe = path.startsWith("recipe/"), tag = path.startsWith("tags/item/");
+                  if ((!recipe && !tag) || !path.endsWith(".json")) return;
+                  JsonObject json = JsonParser.parseReader(new InputStreamReader(in, StandardCharsets.UTF_8)).getAsJsonObject();
+                  String name = path.substring(recipe ? 7 : 10, path.length() - 5);
+                  if (recipe) {
+                      RECIPES.put(namespace + ":" + name, json);
+                  } else {
+                      // Tag yang sama dari beberapa sumber digabung
+                      JsonObject old = TAGS.putIfAbsent(namespace + ":" + name, json);
+                      if (old != null) old.getAsJsonArray("values").addAll(json.getAsJsonArray("values"));
+                  }
+              }
+
+              private static ItemStack item(String id) {
+                  Identifier key = Identifier.tryParse(id);
+                  return key == null ? ItemStack.EMPTY : new ItemStack(BuiltInRegistries.ITEM.getValue(key));
+              }
+
+              private static void expand(String id, List<ItemStack> out, Set<String> seen) {
+                  if (!id.startsWith("#")) {
+                      ItemStack stack = item(id);
+                      if (!stack.isEmpty()) out.add(stack);
+                      return;
+                  }
+                  String tag = id.substring(1).contains(":") ? id.substring(1) : "minecraft:" + id.substring(1);
+                  JsonObject json = TAGS.get(tag);
+                  if (json == null || !seen.add(tag)) return;
+                  for (JsonElement e : json.getAsJsonArray("values")) {
+                      expand(e.isJsonObject() ? e.getAsJsonObject().get("id").getAsString() : e.getAsString(), out, seen);
+                  }
+              }
+
+              private static List<ItemStack> ingredient(JsonElement e) {
+                  List<ItemStack> out = new ArrayList<>();
+                  if (e == null) return out;
+                  if (e.isJsonArray()) {
+                      e.getAsJsonArray().forEach(child -> out.addAll(ingredient(child)));
+                  } else if (e.isJsonObject()) {
+                      JsonObject o = e.getAsJsonObject();
+                      if (o.has("item")) expand(o.get("item").getAsString(), out, new HashSet<>());
+                      if (o.has("tag")) expand("#" + o.get("tag").getAsString(), out, new HashSet<>());
+                  } else {
+                      expand(e.getAsString(), out, new HashSet<>());
+                  }
+                  return out;
+              }
+
+              private static void parse(JsonObject json) {
+                  JsonElement result = json.get("result");
+                  if (result == null) return;
+                  ItemStack output = item(result.isJsonObject() ? result.getAsJsonObject().get("id").getAsString() : result.getAsString());
+                  if (output.isEmpty()) return;
+                  if (result.isJsonObject() && result.getAsJsonObject().has("count"))
+                      output.setCount(result.getAsJsonObject().get("count").getAsInt());
+
+                  String type = json.get("type").getAsString().replace("minecraft:", "");
+                  List<List<ItemStack>> in = new ArrayList<>();
+                  int width = 3;
+                  switch (type) {
+                      case "crafting_shaped" -> {
+                          var pattern = json.getAsJsonArray("pattern");
+                          width = pattern.get(0).getAsString().length();
+                          for (JsonElement row : pattern)
+                              for (char c : row.getAsString().toCharArray())
+                                  in.add(ingredient(json.getAsJsonObject("key").get(String.valueOf(c))));
+                      }
+                      case "crafting_shapeless" -> json.getAsJsonArray("ingredients").forEach(e -> in.add(ingredient(e)));
+                      case "crafting_transmute" -> {
+                          in.add(ingredient(json.get("input")));
+                          in.add(ingredient(json.get("material")));
+                      }
+                      case "smelting", "blasting", "smoking", "campfire_cooking", "stonecutting" ->
+                              in.add(ingredient(json.get("ingredient")));
+                      case "smithing_transform" -> {
+                          in.add(ingredient(json.get("template")));
+                          in.add(ingredient(json.get("base")));
+                          in.add(ingredient(json.get("addition")));
+                      }
+                      default -> {
+                          return;
+                      }
+                  }
+                  all.add(new Recipe(type.replace('_', ' '), width, in, output));
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis SettingsScreen.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/SettingsScreen.java")"
+          cat > "mod/src/main/java/com/blaze/ui/SettingsScreen.java" <<'BLAZE_EOF'
+          package com.blaze.ui;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.network.chat.Component;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.function.Consumer;
+          import java.util.function.Supplier;
+
+          public class SettingsScreen extends Screen {
+              private record Hit(int x, int y, int w, int h, Consumer<Double> action, boolean slider) {
+                  boolean has(double mx, double my) {
+                      return mx >= x && mx < x + w && my >= y && my < y + h;
+                  }
+              }
+
+              private final List<Hit> hits = new ArrayList<>();
+              private Hit dragging;
+              private boolean offHand, preview;
+              private int scroll, maxScroll;
+
+              public SettingsScreen() {
+                  super(Component.literal("Blaze UI Settings"));
+              }
+
+              private Config.Hand hand() {
+                  return offHand ? Config.I.off : Config.I.main;
+              }
+
+              @Override
+              public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float partial) {
+                  // Kosong supaya dunia tetap terlihat (live preview)
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float partial) {
+                  hits.clear();
+                  button(g, width - 86, 4, 82, 18, preview ? "Tampilkan" : "Live preview", !preview, mx, my, () -> preview = !preview);
+                  if (preview) return;
+
+                  int pw = Math.min(270, width - 12);
+                  int top = 26, bottom = height - 28;
+                  Glass.panel(g, 4, 4, pw, 18);
+                  g.drawCenteredString(font, title, 4 + pw / 2, 9, 0xFFFFFFFF);
+                  Glass.panel(g, 4, top, pw, bottom - top);
+
+                  int visibleFrom = hits.size();
+                  g.enableScissor(4, top + 2, 4 + pw, bottom - 2);
+                  Config c = Config.I;
+                  int x = 10, w = pw - 12, y = top + 5 - scroll;
+                  y = toggle(g, x, y, w, "Fast Trading", () -> c.fastTrade, () -> c.fastTrade = !c.fastTrade, mx, my);
+                  y = toggle(g, x, y, w, "Rainbow Outline", () -> c.rainbowOutline, () -> c.rainbowOutline = !c.rainbowOutline, mx, my);
+                  y = toggle(g, x, y, w, "Rainbow XP Bar", () -> c.rainbowXp, () -> c.rainbowXp = !c.rainbowXp, mx, my);
+                  y = toggle(g, x, y, w, "Freelook", () -> c.freelook, () -> c.freelook = !c.freelook, mx, my);
+                  y = toggle(g, x, y, w, "Raid Glowing", () -> c.raidGlow, () -> c.raidGlow = !c.raidGlow, mx, my);
+                  y = toggle(g, x, y, w, "Jade (info target)", () -> c.jade, () -> c.jade = !c.jade, mx, my);
+                  y = toggle(g, x, y, w, "Custom Cape", () -> c.cape, () -> c.cape = !c.cape, mx, my);
+                  y = toggle(g, x, y, w, "View Model", () -> c.viewModel, () -> c.viewModel = !c.viewModel, mx, my);
+
+                  y = toggle(g, x, y, w, "Custom Crosshair", () -> c.crosshair, () -> c.crosshair = !c.crosshair, mx, my);
+                  int half = (w - 4) / 2;
+                  button(g, x, y, w, 18, "Bentuk: " + Crosshair.SHAPES[Math.floorMod(c.crossShape, Crosshair.SHAPES.length)],
+                          false, mx, my, () -> c.crossShape = (c.crossShape + 1) % Crosshair.SHAPES.length);
+                  y += 22;
+                  int sw = w / Crosshair.COLORS.length;
+                  for (int i = 0; i < Crosshair.COLORS.length; i++) {
+                      int color = Crosshair.COLORS[i], sx = x + i * sw;
+                      hits.add(new Hit(sx, y, sw, 18, v -> c.crossColor = color, false));
+                      if (c.crossColor == color) g.fill(sx, y, sx + sw - 2, y + 18, 0xFFFFFFFF);
+                      g.fill(sx + 2, y + 2, sx + sw - 4, y + 16, color == 0 ? Config.rainbow(0) : color);
+                  }
+                  y += 22;
+                  slider(g, x, y, half, "Ukuran", c.crossSize, 0.4f, 3, 1, v -> c.crossSize = v, mx, my);
+                  slider(g, x + half + 4, y, half, "Tebal", c.crossThick, 1, 4, 1, v -> c.crossThick = v, mx, my);
+                  y += 30;
+                  slider(g, x, y, half, "Jarak", c.crossGap, 0, 8, 1, v -> c.crossGap = v, mx, my);
+                  Glass.round(g, x + half + 4, y, half, 48, 0x90607088);
+                  Crosshair.draw(g, x + half + 4 + half / 2, y + 24);
+                  y += 54;
+
+                  Glass.button(g, x, y, w, 18, false, false);
+                  g.drawString(font, "Hand Tuning", x + 8, y + 5, 0xFFFFFFFF, false);
+                  y += 22;
+                  button(g, x, y, half, 18, "Main", !offHand, mx, my, () -> offHand = false);
+                  button(g, x + half + 4, y, half, 18, "Off", offHand, mx, my, () -> offHand = true);
+                  y += 22;
+
+                  Config.Hand h = hand();
+                  slider(g, x, y, half, "Sideways", h.x, -1, 1, 0, v -> h.x = v, mx, my);
+                  slider(g, x + half + 4, y, half, "Up / Down", h.y, -1, 1, 0, v -> h.y = v, mx, my);
+                  y += 30;
+                  slider(g, x, y, half, "Forward / Back", h.z, -1, 1, 0, v -> h.z = v, mx, my);
+                  slider(g, x + half + 4, y, half, "Arm Scale", h.scale, 0.3f, 2, 1, v -> h.scale = v, mx, my);
+                  y += 30;
+                  slider(g, x, y, half, "Pitch", h.pitch, -180, 180, 0, v -> h.pitch = v, mx, my);
+                  slider(g, x + half + 4, y, half, "Yaw", h.yaw, -180, 180, 0, v -> h.yaw = v, mx, my);
+                  y += 30;
+                  slider(g, x, y, half, "Roll", h.roll, -180, 180, 0, v -> h.roll = v, mx, my);
+                  button(g, x + half + 4, y + 8, half, 18, "Mirror Hand", false, mx, my, this::mirror);
+                  y += 34;
+                  g.disableScissor();
+                  maxScroll = Math.max(0, y + scroll - bottom);
+
+                  // Buang area klik yang tergulung keluar panel
+                  for (int i = hits.size() - 1; i >= visibleFrom; i--) {
+                      Hit hit = hits.get(i);
+                      if (hit.y() + hit.h() / 2 < top || hit.y() + hit.h() / 2 > bottom) hits.remove(i);
+                  }
+
+                  int bw = (pw - 8) / 3;
+                  button(g, 4, height - 24, bw, 20, "Reset Hand", false, mx, my, () -> {
+                      if (offHand) c.off = new Config.Hand(); else c.main = new Config.Hand();
+                  });
+                  button(g, 8 + bw, height - 24, bw, 20, "Reset All", false, mx, my, () -> {
+                      String cape = c.capeName;
+                      Config.I = new Config();
+                      Config.I.capeName = cape;
+                  });
+                  button(g, 12 + bw * 2, height - 24, bw, 20, "Done", true, mx, my, this::onClose);
+              }
+
+              private void mirror() {
+                  Config.Hand from = hand();
+                  Config.Hand to = offHand ? Config.I.main : Config.I.off;
+                  to.x = -from.x; to.y = from.y; to.z = from.z; to.scale = from.scale;
+                  to.pitch = from.pitch; to.yaw = -from.yaw; to.roll = -from.roll;
+              }
+
+              private void button(GuiGraphics g, int x, int y, int w, int h, String text, boolean selected, int mx, int my, Runnable run) {
+                  Hit hit = new Hit(x, y, w, h, v -> run.run(), false);
+                  hits.add(hit);
+                  Glass.button(g, x, y, w, h, selected, hit.has(mx, my));
+                  g.drawCenteredString(font, text, x + w / 2, y + (h - 8) / 2, 0xFFFFFFFF);
+              }
+
+              private int toggle(GuiGraphics g, int x, int y, int w, String label, Supplier<Boolean> get, Runnable flip, int mx, int my) {
+                  button(g, x, y, w, 20, "", false, mx, my, flip);
+                  g.drawString(font, label, x + 8, y + 6, 0xFFE8EEF8, false);
+                  boolean on = get.get();
+                  Glass.round(g, x + w - 34, y + 4, 28, 12, on ? 0xFF2F7DD1 : 0xFF2A323F);
+                  Glass.round(g, on ? x + w - 18 : x + w - 32, y + 6, 10, 8, 0xFFE8F4FF);
+                  return y + 23;
+              }
+
+              private void slider(GuiGraphics g, int x, int y, int w, String label, float value, float min, float max,
+                                  float def, Consumer<Float> set, int mx, int my) {
+                  g.drawString(font, label + ": " + String.format("%.2f", value), x, y, 0xFFC7D2E2, false);
+                  int bw = w - 18;
+                  Glass.round(g, x, y + 11, bw, 14, 0x90101723);
+                  int fill = (int) ((bw - 6) * Math.clamp((value - min) / (max - min), 0f, 1f));
+                  g.fill(x + 2, y + 17, x + 2 + fill, y + 19, 0xFF4EA1FF);
+                  Glass.round(g, x + fill, y + 12, 6, 12, 0xFFE8F4FF);
+                  hits.add(new Hit(x, y + 11, bw, 14, px -> {
+                      float t = (float) Math.clamp((px - x - 3) / (bw - 6), 0.0, 1.0);
+                      set.accept(min + t * (max - min));
+                  }, true));
+                  button(g, x + bw + 3, y + 11, 15, 14, "R", false, mx, my, () -> set.accept(def));
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                  for (Hit hit : List.copyOf(hits)) {
+                      if (hit.has(event.x(), event.y())) {
+                          if (hit.slider()) dragging = hit;
+                          hit.action().accept(event.x());
+                          return true;
+                      }
+                  }
+                  return super.mouseClicked(event, doubleClick);
+              }
+
+              @Override
+              public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+                  if (dragging != null) {
+                      dragging.action().accept(event.x());
+                      return true;
+                  }
+                  // Geser layar untuk scroll (touchscreen)
+                  scroll = (int) Math.clamp(scroll - dy, 0, maxScroll);
+                  return true;
+              }
+
+              @Override
+              public boolean mouseReleased(MouseButtonEvent event) {
+                  dragging = null;
+                  return super.mouseReleased(event);
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+                  scroll = (int) Math.clamp(scroll - sy * 16, 0, maxScroll);
+                  return true;
+              }
+
+              @Override
+              public void removed() {
+                  Config.save();
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis AvatarRendererMixin.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/AvatarRendererMixin.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/AvatarRendererMixin.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import com.blaze.ui.Capes;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.entity.player.AvatarRenderer;
+          import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+          import net.minecraft.core.ClientAsset;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.entity.Avatar;
+          import net.minecraft.world.entity.player.PlayerSkin;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(AvatarRenderer.class)
+          public class AvatarRendererMixin {
+              @Inject(method = "extractRenderState(Lnet/minecraft/world/entity/Avatar;Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;F)V", at = @At("TAIL"))
+              private void blaze$cape(Avatar avatar, AvatarRenderState state, float partial, CallbackInfo ci) {
+                  if (avatar != Minecraft.getInstance().player) return;
+                  Identifier tex = Capes.current();
+                  if (tex == null) return;
+                  PlayerSkin skin = state.skin;
+                  state.skin = new PlayerSkin(skin.body(), new ClientAsset.ResourceTexture(tex, tex), null, skin.model(), skin.secure());
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis CameraMixin.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/CameraMixin.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/CameraMixin.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import com.blaze.ui.FreeLook;
+          import net.minecraft.client.Camera;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyArg;
+
+          @Mixin(Camera.class)
+          public class CameraMixin {
+              @ModifyArg(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setRotation(FF)V", ordinal = 0), index = 0)
+              private float blaze$yaw(float yaw) {
+                  return FreeLook.active ? FreeLook.yaw : yaw;
+              }
+
+              @ModifyArg(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setRotation(FF)V", ordinal = 0), index = 1)
+              private float blaze$pitch(float pitch) {
+                  return FreeLook.active ? FreeLook.pitch : pitch;
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis EntityMixin.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/EntityMixin.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/EntityMixin.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import com.blaze.ui.Config;
+          import com.blaze.ui.FreeLook;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.monster.Vex;
+          import net.minecraft.world.entity.raid.Raider;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Entity.class)
+          public class EntityMixin {
+              @Inject(method = "turn", at = @At("HEAD"), cancellable = true)
+              private void blaze$freelook(double yaw, double pitch, CallbackInfo ci) {
+                  if (!FreeLook.active || (Object) this != Minecraft.getInstance().player) return;
+                  FreeLook.yaw += (float) yaw * 0.15F;
+                  FreeLook.pitch = Math.clamp(FreeLook.pitch + (float) pitch * 0.15F, -90F, 90F);
+                  ci.cancel();
+              }
+
+              @Inject(method = "getTeamColor", at = @At("HEAD"), cancellable = true)
+              private void blaze$raidColor(CallbackInfoReturnable<Integer> cir) {
+                  Object self = this;
+                  if (Config.I.raidGlow && (self instanceof Raider || self instanceof Vex)) cir.setReturnValue(0xFF3B3B);
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis ExperienceBarMixin.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/ExperienceBarMixin.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/ExperienceBarMixin.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import com.blaze.ui.Config;
+          import net.minecraft.client.DeltaTracker;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.contextualbar.ExperienceBarRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ExperienceBarRenderer.class)
+          public class ExperienceBarMixin {
+              @Inject(method = "renderBackground", at = @At("TAIL"))
+              private void blaze$rainbow(GuiGraphics g, DeltaTracker delta, CallbackInfo ci) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!Config.I.rainbowXp || mc.player == null) return;
+                  int x = (mc.getWindow().getGuiScaledWidth() - 182) / 2;
+                  int y = mc.getWindow().getGuiScaledHeight() - 29;
+                  int fill = (int) (mc.player.experienceProgress * 182);
+                  for (int i = 0; i < fill; i++) {
+                      g.fill(x + i, y + 1, x + i + 1, y + 4, Config.rainbow(i / 182f));
+                  }
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis ItemInHandMixin.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/ItemInHandMixin.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/ItemInHandMixin.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import com.blaze.ui.Config;
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.math.Axis;
+          import net.minecraft.client.player.AbstractClientPlayer;
+          import net.minecraft.client.renderer.ItemInHandRenderer;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ItemInHandRenderer.class)
+          public class ItemInHandMixin {
+              @Inject(method = "renderArmWithItem", at = @At("HEAD"))
+              private void blaze$push(AbstractClientPlayer player, float partial, float pitch, InteractionHand hand, float swing,
+                                      ItemStack stack, float equip, PoseStack pose, SubmitNodeCollector collector, int light, CallbackInfo ci) {
+                  pose.pushPose();
+                  if (!Config.I.viewModel) return;
+                  Config.Hand h = hand == InteractionHand.MAIN_HAND ? Config.I.main : Config.I.off;
+                  pose.translate(h.x, h.y, h.z);
+                  pose.mulPose(Axis.XP.rotationDegrees(h.pitch));
+                  pose.mulPose(Axis.YP.rotationDegrees(h.yaw));
+                  pose.mulPose(Axis.ZP.rotationDegrees(h.roll));
+                  pose.scale(h.scale, h.scale, h.scale);
+              }
+
+              @Inject(method = "renderArmWithItem", at = @At("RETURN"))
+              private void blaze$pop(AbstractClientPlayer player, float partial, float pitch, InteractionHand hand, float swing,
+                                     ItemStack stack, float equip, PoseStack pose, SubmitNodeCollector collector, int light, CallbackInfo ci) {
+                  pose.popPose();
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis MerchantAccessor.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/MerchantAccessor.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/MerchantAccessor.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import net.minecraft.client.gui.screens.inventory.MerchantScreen;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.gen.Accessor;
+
+          @Mixin(MerchantScreen.class)
+          public interface MerchantAccessor {
+              @Accessor("shopItem")
+              int blaze$getShopItem();
+          }
+          BLAZE_EOF
+
+      - name: Tulis MinecraftMixin.java
+        run: |
+          mkdir -p "$(dirname "mod/src/main/java/com/blaze/ui/mixin/MinecraftMixin.java")"
+          cat > "mod/src/main/java/com/blaze/ui/mixin/MinecraftMixin.java" <<'BLAZE_EOF'
+          package com.blaze.ui.mixin;
+
+          import com.blaze.ui.Config;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.monster.Vex;
+          import net.minecraft.world.entity.raid.Raider;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Minecraft.class)
+          public class MinecraftMixin {
+              @Inject(method = "shouldEntityAppearGlowing", at = @At("HEAD"), cancellable = true)
+              private void blaze$glow(Entity entity, CallbackInfoReturnable<Boolean> cir) {
+                  if (Config.I.raidGlow && (entity instanceof Raider || entity instanceof Vex)) cir.setReturnValue(true);
+              }
+          }
+          BLAZE_EOF
+
+      - name: Tulis en_us.json
+        run: |
+          mkdir -p "$(dirname "mod/src/main/resources/assets/blazeui/lang/en_us.json")"
+          cat > "mod/src/main/resources/assets/blazeui/lang/en_us.json" <<'BLAZE_EOF'
+          {
+            "key.category.blazeui.main": "Blaze UI",
+            "key.blazeui.menu": "Menu Setting",
+            "key.blazeui.cape": "Menu Cape",
+            "key.blazeui.items": "Daftar Item",
+            "key.blazeui.freelook": "Freelook (tahan)"
+          }
+          BLAZE_EOF
+
+      - name: Tulis blazeui.mixins.json
+        run: |
+          mkdir -p "$(dirname "mod/src/main/resources/blazeui.mixins.json")"
+          cat > "mod/src/main/resources/blazeui.mixins.json" <<'BLAZE_EOF'
+          {
+            "required": true,
+            "package": "com.blaze.ui.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["AvatarRendererMixin", "CameraMixin", "EntityMixin", "ExperienceBarMixin", "ItemInHandMixin", "MerchantAccessor", "MinecraftMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          BLAZE_EOF
+
+      - name: Tulis fabric.mod.json
+        run: |
+          mkdir -p "$(dirname "mod/src/main/resources/fabric.mod.json")"
+          cat > "mod/src/main/resources/fabric.mod.json" <<'BLAZE_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "blazeui",
+            "version": "1.0.0",
+            "name": "Blaze UI",
+            "environment": "client",
+            "entrypoints": { "client": ["com.blaze.ui.BlazeClient"] },
+            "mixins": ["blazeui.mixins.json"],
+            "depends": { "fabricloader": ">=0.18.0", "minecraft": "1.21.11", "fabric-api": "*" }
+          }
+          BLAZE_EOF
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.8.2'
+
+      - name: Build jar
+        run: gradle build --stacktrace
+        working-directory: mod
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: blazeui-1.21.11
+          path: mod/build/libs/*.jar
